@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  HOMEBREW_NO_ANALYTICS: "1"
+
+jobs:
+  test:
+    name: Homebrew Cask (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - ubuntu-latest
+    steps:
+      # Sets up Homebrew on macOS and Linux, symlinks $GITHUB_WORKSPACE to
+      # Library/Taps/clickhouse/homebrew-tap, and trusts clickhouse/tap.
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@b4c226ae32acab42c7c2c0745ad224a1e9958022
+        with:
+          stable: true
+
+      - name: Checkout tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate syntax and metadata
+        run: |
+          ruby -c Casks/clickhousectl.rb
+          python3 -m json.tool tap_migrations.json >/dev/null
+
+      - name: Check Homebrew style
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew style clickhouse/tap
+
+      # Run strict + online cask and tap audits on the host OS/arch, plus
+      # offline strict audits across all 4 supported OS/arch targets.
+      #
+      # Note: Homebrew 7.0 only runs Apple signing/notarization checks
+      # (`audit_signing`) on third-party taps when `--new` is passed. Because
+      # v0.6.1 macOS binaries are ad-hoc signed only (Developer ID signing and
+      # notarization land in the release following ClickHouse/clickhousectl#1532),
+      # `--new` is intentionally omitted here for now. Once the first signed and
+      # notarized release ships, switch macOS audit to `--new` (or add a strict
+      # `codesign --verify -R=notarized --check-notarization` check).
+      - name: Audit cask and tap
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew audit --cask --strict --online --skip-style clickhouse/tap/clickhousectl
+          brew audit --cask --strict --os=all --arch=all --skip-style clickhouse/tap/clickhousectl
+
+      - name: Install cask
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install --cask clickhouse/tap/clickhousectl
+
+      - name: Verify clickhousectl and chctl binaries
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          prefix="$(brew --prefix)"
+          expected_version="$(brew info --cask --json=v2 clickhouse/tap/clickhousectl | python3 -c 'import json, sys; print(json.load(sys.stdin)["casks"][0]["version"])')"
+
+          test -L "${prefix}/bin/clickhousectl"
+          test -L "${prefix}/bin/chctl"
+
+          # Homebrew 5+/6+/7+ unconditionally sets `com.apple.quarantine` on
+          # macOS cask downloads (and removed `--no-quarantine`). Because v0.6.1
+          # macOS binaries are not yet Developer ID signed/notarized, Gatekeeper
+          # kills the quarantined binary with SIGKILL (exit 137). Release
+          # quarantine only when the binary is not yet notarized; remove this
+          # fallback once the first signed/notarized release ships.
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            real_bin="$(readlink "${prefix}/bin/clickhousectl")"
+            if ! codesign --verify -R=notarized --check-notarization "${real_bin}" 2>/dev/null; then
+              echo "::warning::macOS binary for v${expected_version} is not notarized; releasing com.apple.quarantine for smoke test"
+              xattr -d com.apple.quarantine "${real_bin}" 2>/dev/null || true
+            fi
+          fi
+
+          out_primary="$("${prefix}/bin/clickhousectl" --version)"
+          out_alias="$("${prefix}/bin/chctl" --version)"
+          echo "clickhousectl --version: ${out_primary}"
+          echo "chctl --version: ${out_alias}"
+
+          printf '%s\n' "${out_primary}" | grep -qF "${expected_version}"
+          printf '%s\n' "${out_alias}" | grep -qF "${expected_version}"
+
+      - name: Uninstall cask
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          prefix="$(brew --prefix)"
+          brew uninstall --cask clickhouse/tap/clickhousectl
+          test ! -e "${prefix}/bin/clickhousectl"
+          test ! -e "${prefix}/bin/chctl"
